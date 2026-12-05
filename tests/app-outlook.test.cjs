@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function harness({ cancelPermission = false, wrongAccount = false, embedded = false, automatic = false, executeFailure = false, mailbox, failVerificationFor, failRule = false, failGmailFilters = false, stored = new Map() } = {}) {
+function harness({ cancelPermission = false, wrongAccount = false, embedded = false, automatic = false, executeFailure = false, mailbox, failVerificationFor, failRule = false, failGmailFilters = false, stored = new Map(), inboxThreads, gmailPages } = {}) {
   const nodes = new Map();
   function node() {
     return {
@@ -58,6 +58,11 @@ function harness({ cancelPermission = false, wrongAccount = false, embedded = fa
       if (new URL(url).hostname === 'gmail.googleapis.com') {
         if (failGmailFilters && new URL(url).pathname.endsWith('/settings/filters')) throw Error('Filters unavailable');
         if (new URL(url).pathname.endsWith('/profile')) return Response.json({ emailAddress: wrongAccount ? 'other@example.com' : 'owner@example.com' });
+        const gmailPath = new URL(url).pathname;
+        if (inboxThreads && gmailPath.endsWith('/labels/INBOX')) return Response.json({ threadsTotal: inboxThreads.shift() });
+        if (gmailPages && gmailPath.endsWith('/users/me/messages')) return Response.json(gmailPages[new URL(url).searchParams.get('pageToken') || 'first']);
+        const listedId = gmailPages && gmailPath.match(/\/users\/me\/messages\/([^/]+)$/)?.[1];
+        if (listedId) return Response.json({ id: listedId, payload: { headers: [{ name: 'From', value: `Shop <${listedId.split('-')[0]}@shop.example>` }] } });
         return Response.json({});
       }
       const p = new URL(url).pathname;
@@ -740,4 +745,40 @@ test('trash has its own destination and executes only after its single reviewed 
   await s.click('#undo-outlook-archive');
   assert.equal(s.run('outlookActionResult.entries[0].restored'), true);
   assert.deepEqual(s.calls.filter((call) => call.method === 'POST').map((call) => JSON.parse(call.body).destinationId), ['deleteditems', 'inbox']);
+});
+
+test('Gmail cleans the inbox before sending unsubscribes and reports inbox conversations before and after', async () => {
+  const s = harness({ automatic: true, inboxThreads: [90, 12] }); useGmailNewsletter(s);
+  s.run("gmailPreviewResult={profile:{emailAddress:'owner@example.com'}}; state.current.chosen='trash';");
+  await s.click('#review-actions');
+  await s.click('#confirm-actions');
+  const trash = s.calls.findIndex((call) => call.method === 'POST' && /message-one\/trash$/.test(call.url.pathname));
+  const execute = s.calls.findIndex((call) => call.url.pathname.endsWith('/execute'));
+  assert.ok(trash >= 0 && execute > trash, 'inbox cleanup runs before the unsubscribe request');
+  const metrics = s.run('batchResultMetrics(autoUnsubscribeContext)');
+  assert.deepEqual(Array.from(metrics[0]), ['resultInboxConversations', '90 → 12']);
+  assert.equal(s.run('gmailActionResult.emailCount'), 1);
+});
+
+test('Gmail summary counts only emails that left the inbox, not emails kept by choice', async () => {
+  const s = harness({ automatic: true }); useGmailNewsletter(s);
+  s.run("gmailPreviewResult={profile:{emailAddress:'owner@example.com'}};");
+  await s.click('#review-actions');
+  await s.click('#confirm-actions');
+  assert.equal(s.run('gmailActionResult.emailCount'), 0);
+  assert.equal(s.calls.filter((call) => call.url.pathname.endsWith('/labels/INBOX')).length, 0);
+});
+
+test('Gmail scan reads every inbox page instead of only the latest 100 messages', async () => {
+  const s = harness({ gmailPages: {
+    first: { messages: [{ id: 'alpha-1' }, { id: 'alpha-2' }], nextPageToken: 'second' },
+    second: { messages: [{ id: 'beta-1' }] }
+  } });
+  s.run("gmailAccessToken = 'synthetic-read-token'");
+  const result = await s.run('readGmailMetadata()');
+  assert.equal(result.scanned, 3);
+  const pages = s.calls.filter((call) => call.url.pathname.endsWith('/users/me/messages'));
+  assert.equal(pages.length, 2);
+  assert.equal(pages[1].url.searchParams.get('pageToken'), 'second');
+  assert.equal(result.senders.reduce((sum, sender) => sum + sender.count, 0), 3);
 });

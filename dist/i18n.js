@@ -962,6 +962,17 @@
   Object.entries(manualConfirmationCopy).forEach(([language, values]) => {
     ["manualLinkOpened", "manualConfirmSender", "manualConfirmOpened"].forEach((key, index) => { translations[language][key] = values[index]; });
   });
+  const inboxFirstCopy = {
+    en: ["Reading your inbox… {done} of {total} emails", "Clearing your inbox… {moved} of {total} emails", "Inbox conversations (before → after)"],
+    pt: ["A ler a caixa de entrada… {done} de {total} emails", "A limpar a caixa de entrada… {moved} de {total} emails", "Conversas na caixa de entrada (antes → depois)"],
+    it: ["Lettura della posta in arrivo… {done} di {total} email", "Pulizia della posta in arrivo… {moved} di {total} email", "Conversazioni in arrivo (prima → dopo)"],
+    es: ["Leyendo tu bandeja de entrada… {done} de {total} correos", "Limpiando tu bandeja de entrada… {moved} de {total} correos", "Conversaciones en la bandeja (antes → después)"],
+    fr: ["Lecture de votre boîte de réception… {done} sur {total} emails", "Nettoyage de votre boîte de réception… {moved} sur {total} emails", "Conversations dans la boîte (avant → après)"],
+    de: ["Posteingang wird gelesen… {done} von {total} E-Mails", "Posteingang wird aufgeräumt… {moved} von {total} E-Mails", "Unterhaltungen im Posteingang (vorher → nachher)"]
+  };
+  Object.entries(inboxFirstCopy).forEach(([language, values]) => {
+    ["gmailScanProgress", "inboxCleanupProgress", "resultInboxConversations"].forEach((key, index) => { translations[language][key] = values[index]; });
+  });
   const supported = Object.keys(translations);
   const normalise = (value) => String(value || "").toLowerCase().split("-")[0];
   const detectLanguage = () => {
