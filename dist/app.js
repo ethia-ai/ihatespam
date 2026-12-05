@@ -762,22 +762,49 @@ async function readOutlookMetadata() {
   };
 }
 
+// Read the whole inbox (up to this cap), not only the latest page, so a cleanup
+// visibly empties the inbox instead of touching a small recent slice.
+const GMAIL_SCAN_LIMIT = 500;
+
+async function readGmailInboxCount() {
+  try {
+    const label = await gmailFetch("users/me/labels/INBOX");
+    return Number.isFinite(label.threadsTotal) ? label.threadsTotal : null;
+  } catch (_) { return null; }
+}
+
+function showScanProgress(done, total) {
+  if (!total) return;
+  $("#loading-status").textContent = t("gmailScanProgress", { done, total });
+  $("#loading-progress").style.width = `${Math.round(18 + (done / total) * 77)}%`;
+}
+
 async function readGmailMetadata() {
   const profile = await gmailFetch("users/me/profile");
-  const listed = await gmailFetch("users/me/messages", { labelIds: "INBOX", maxResults: "100" });
-  const ids = (listed.messages || []).map((message) => message.id);
+  const ids = [];
+  let pageToken;
+  do {
+    const params = { labelIds: "INBOX", maxResults: String(Math.min(500, GMAIL_SCAN_LIMIT - ids.length)) };
+    if (pageToken) params.pageToken = pageToken;
+    const listed = await gmailFetch("users/me/messages", params);
+    (listed.messages || []).forEach((message) => ids.push(message.id));
+    pageToken = listed.nextPageToken;
+  } while (pageToken && ids.length < GMAIL_SCAN_LIMIT);
   const headers = ["From", "Subject", "Date", "Authentication-Results", "List-Unsubscribe", "List-Unsubscribe-Post"];
   const details = [];
   let cursor = 0;
+  let done = 0;
+  showScanProgress(0, ids.length);
   const worker = async () => {
     while (cursor < ids.length) {
       const id = ids[cursor++];
       try {
         details.push(await gmailFetch(`users/me/messages/${id}`, { format: "metadata", metadataHeaders: headers }));
       } catch (_) { /* A message can disappear while the inbox is being scanned. */ }
+      showScanProgress(++done, ids.length);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(6, Math.max(1, ids.length)) }, worker));
+  await Promise.all(Array.from({ length: Math.min(8, Math.max(1, ids.length)) }, worker));
 
   const grouped = new Map();
   details.forEach((message) => {
@@ -1366,19 +1393,23 @@ async function mapWithLimit(values, limit, callback) {
   await Promise.all(workers);
 }
 
-async function applyExistingAction(sender, action) {
+async function applyExistingAction(sender, action, onMoved = () => {}) {
   const ids = sender.messageIds || [];
   if (!ids.length || action === "keep") return;
   if (action === "archive") {
     await batchModify(ids, [], ["INBOX"]);
+    onMoved(ids.length);
     return;
   }
   if (action === "spam" || action === "spam_trash") {
     await batchModify(ids, ["SPAM"], ["INBOX"]);
-    if (action === "spam") return;
+    if (action === "spam") { onMoved(ids.length); return; }
   }
   if (action === "trash" || action === "spam_trash") {
-    await mapWithLimit(ids, 4, (id) => gmailRequest(`users/me/messages/${id}/trash`, { method: "POST" }));
+    await mapWithLimit(ids, 6, async (id) => {
+      await gmailRequest(`users/me/messages/${id}/trash`, { method: "POST" });
+      onMoved(1);
+    });
   }
 }
 
@@ -1386,47 +1417,62 @@ function normaliseFilterSender(value = "") {
   return value.trim().replace(/^\(|\)$/g, "").toLowerCase();
 }
 
-async function applyGmailActions(context) {
+// Step 1 of a Gmail batch: empty the inbox first, so the person sees the result
+// straight away. Unsubscribes and filters run afterwards and cannot delay it.
+async function applyGmailInboxCleanup(context, onProgress = () => {}) {
   const actions = context.actions;
-  const emails = actions.reduce((sum, entry) => sum + entry.messageIds.length, 0);
-  const needsBlocking = actions.some((entry) => entry.future.includes("block"));
+  const total = actions.reduce((sum, entry) => sum + (entry.current === "keep" ? 0 : entry.messageIds.length), 0);
+  let moved = 0;
+  onProgress(moved, total);
+  const items = [];
+  for (const entry of actions) {
+    if (!autoCurrent(context)) throw new Error("plan_invalid");
+    const item = { sender: entry.sender, errors: [], cleanupFailed: false };
+    try {
+      await applyExistingAction({ ...entry.sender, messageIds: entry.messageIds }, entry.current, (count) => {
+        moved += count;
+        onProgress(moved, total);
+      });
+    } catch (error) { item.errors.push(error); item.cleanupFailed = true; }
+    items.push(item);
+  }
+  // Count only emails that really left the inbox, not every scanned email of the selected senders.
+  const emailCount = actions.reduce((sum, entry, index) =>
+    sum + (entry.current === "keep" || items[index].cleanupFailed ? 0 : entry.messageIds.length), 0);
+  return { items, emailCount, unsubscribes: [] };
+}
+
+// Step 3 of a Gmail batch: create "block" filters for future email.
+async function applyGmailBlockFilters(context, result) {
+  const targets = context.actions.filter((entry) => entry.future.includes("block"));
+  if (!targets.length) return;
+  const itemFor = (sender) => result.items.find((item) => item.sender === sender);
   const knownBlocked = new Set();
-  if (needsBlocking) {
+  try {
     const response = await gmailRequest("users/me/settings/filters");
     (response.filter || []).forEach((filter) => {
       if ((filter.action?.addLabelIds || []).includes("TRASH") && filter.criteria?.from) {
         knownBlocked.add(normaliseFilterSender(filter.criteria.from));
       }
     });
+  } catch (error) {
+    targets.forEach((entry) => itemFor(entry.sender)?.errors.push(error));
+    return;
   }
-
-  const items = [];
-  for (const entry of actions) {
+  for (const entry of targets) {
     if (!autoCurrent(context)) throw new Error("plan_invalid");
-    const sender = entry.sender;
-    const item = { sender, errors: [] };
-    if (entry.future.includes("block")) {
-      for (const address of senderAddresses({ members: entry.futureMembers })) {
-        if (knownBlocked.has(normaliseFilterSender(address))) continue;
-        try {
-          await gmailRequest("users/me/settings/filters", {
-            method: "POST",
-            body: { criteria: { from: address }, action: { addLabelIds: ["TRASH"] } }
-          });
-          knownBlocked.add(normaliseFilterSender(address));
-        } catch (error) { item.errors.push(error); }
-      }
+    const item = itemFor(entry.sender);
+    for (const address of senderAddresses({ members: entry.futureMembers })) {
+      if (knownBlocked.has(normaliseFilterSender(address))) continue;
+      try {
+        await gmailRequest("users/me/settings/filters", {
+          method: "POST",
+          body: { criteria: { from: address }, action: { addLabelIds: ["TRASH"] } }
+        });
+        knownBlocked.add(normaliseFilterSender(address));
+      } catch (error) { item?.errors.push(error); }
     }
-    try { await applyExistingAction({ ...sender, messageIds: entry.messageIds }, entry.current); }
-    catch (error) { item.errors.push(error); }
-    items.push(item);
   }
-
-  return {
-    items,
-    emailCount: emails,
-    unsubscribes: []
-  };
 }
 
 const autoToken = () => state.mode === "gmail" ? gmailAccessToken : outlookAccessToken;
@@ -1707,8 +1753,9 @@ function batchCleanupItems(context) {
     .filter((item) => context.actions.some((a) => a.sender === item.sender && (a.current !== "keep" || a.future.includes("block") || a.future.includes("auto_trash"))));
   const grouped = new Map();
   for (const item of raw) {
-    const combined = grouped.get(item.sender) || { sender: item.sender, errors: [], changedIds: [], ruleIds: [] };
+    const combined = grouped.get(item.sender) || { sender: item.sender, errors: [], changedIds: [], ruleIds: [], cleanupFailed: false };
     combined.errors.push(...(item.errors || []));
+    combined.cleanupFailed ||= Boolean(item.cleanupFailed);
     combined.changedIds.push(...(item.changedIds || []));
     combined.ruleIds.push(...(item.ruleIds || []));
     grouped.set(item.sender, combined);
@@ -1755,9 +1802,11 @@ function batchResultMetrics(context) {
   let blocked = 0;
   for (const item of currentCleanup) {
     if (item.changedIds) item.changedIds.forEach((id) => changedIds.add(id));
-    if (item.errors.length) continue;
     const action = context.actions.find((a) => a.sender === item.sender);
-    if (action.current !== "keep") action.messageIds.forEach((id) => changedIds.add(id));
+    // Gmail: a failed filter must not hide emails that did leave the inbox.
+    if (context.provider === "gmail" && action.current !== "keep" && !item.cleanupFailed) action.messageIds.forEach((id) => changedIds.add(id));
+    if (item.errors.length) continue;
+    if (context.provider !== "gmail" && action.current !== "keep") action.messageIds.forEach((id) => changedIds.add(id));
     if (action.future.includes("block")) blocked++;
   }
   const automaticDeletedRules = ruleItems.reduce((count, item) => count + (item.ruleIds?.length || 0), 0);
@@ -1769,6 +1818,9 @@ function batchResultMetrics(context) {
     : cleanup.filter((item) => item.errors.length).length;
   const remaining = manualRemaining + uncertain + cleanupFailures;
   const metrics = [];
+  if (Number.isFinite(context.inboxBefore) && Number.isFinite(context.inboxAfter) && context.inboxBefore !== context.inboxAfter) {
+    metrics.push(["resultInboxConversations", `${context.inboxBefore} → ${context.inboxAfter}`]);
+  }
   if (context.actions.some((a) => a.current !== "keep")) metrics.push(["resultEmailsTreated", changedIds.size]);
   if (context.provider === "gmail" && context.actions.some((a) => a.future.includes("block"))) metrics.push(["resultSendersBlocked", blocked]);
   if (context.provider === "outlook" && context.actions.some((a) => a.future.includes("auto_trash"))) metrics.push(["resultAutomaticDeletedRules", automaticDeletedRules]);
@@ -1868,6 +1920,15 @@ async function confirmBatch() {
   if (manualOnly) confirmManualSenders(context, context.senders);
   context.phase = "sending"; setOutlookBusy(true); renderBatchReview();
   try {
+    if (context.provider === "gmail") {
+      // Inbox first: the visible result should not wait for unsubscribe requests.
+      context.movesEmails = context.actions.some((a) => a.current !== "keep" && a.messageIds.length);
+      if (context.movesEmails) context.inboxBefore = await readGmailInboxCount();
+      gmailActionResult = await applyGmailInboxCleanup(context, (moved, total) => {
+        if (total && autoUnsubscribeContext === context) $("#review-loading-copy").textContent = t("inboxCleanupProgress", { moved, total });
+      });
+      if (autoUnsubscribeContext === context) setReviewLoading("applyingEmailActions");
+    }
     if (context.rows.some((row) => row.status === "ready")) {
       try {
         const value = await autoRequest("execute", { plan: context.plan, token: context.token, confirmed: true }, context);
@@ -1878,13 +1939,15 @@ async function confirmBatch() {
         context.results = context.rows.map((row) => row.status === "ready" ? { status: "uncertain", reason: "outcome_unknown" } : row);
       }
     } else context.results = context.rows;
-    // Save accepted unsubscribe results before independent mailbox cleanup can fail.
+    // Save accepted unsubscribe results before the independent filter step can fail.
     context.results.forEach((result, index) => {
       if (result.status === "requested") rememberTreatedSender(context.senders[index]);
     });
     context.plan = null;
-    if (context.provider === "gmail") gmailActionResult = await applyGmailActions(context);
-    else {
+    if (context.provider === "gmail") {
+      await applyGmailBlockFilters(context, gmailActionResult);
+      if (context.movesEmails) context.inboxAfter = await readGmailInboxCount();
+    } else {
       if (context.outlookPlans?.length) await applyOutlookBatchActions(context);
       if (context.actions.some((action) => action.future.includes("auto_trash"))) await applyOutlookRules(context);
     }
